@@ -1,11 +1,12 @@
 "use client";
 
-import React, { useMemo, useState, useEffect } from "react";
+import React, { useMemo, useState, useEffect, useCallback } from "react";
 import {
   APIProvider,
   Map,
   Marker,
   Circle,
+  InfoWindow,
   useMapsLibrary,
   useMap,
 } from "@vis.gl/react-google-maps";
@@ -17,7 +18,6 @@ const INDIA_BOUNDS = {
   east: 97.7,
   west: 68.0,
 };
-const LATEST_RAINFALL_DATE = "2024-12-31";
 
 function toRad(value) {
   return (value * Math.PI) / 180;
@@ -98,17 +98,98 @@ function findAreaAtDrop(projection, areas, dropLatLng, dropPixel) {
 function todayString() {
   const now = new Date();
   const year = now.getFullYear();
-  if (year > 2024) return LATEST_RAINFALL_DATE;
   const month = String(now.getMonth() + 1).padStart(2, "0");
   const day = String(now.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
 }
 
-function riskColor(risk) {
-  if (risk === "HIGH") return "#dc2626";
-  if (risk === "MEDIUM") return "#d97706";
-  if (risk === "LOW") return "#16a34a";
-  return "#b91c1c";
+function getRiskVisuals(riskLevel) {
+  switch (riskLevel) {
+    case "HIGH":
+      return {
+        strokeColor: "#dc2626",
+        fillColor: "#ef4444",
+        badgeClass: "risk-high",
+        text: "HIGH",
+      };
+    case "MEDIUM":
+      return {
+        strokeColor: "#d97706",
+        fillColor: "#f59e0b",
+        badgeClass: "risk-medium",
+        text: "MEDIUM",
+      };
+    case "LOW":
+      return {
+        strokeColor: "#16a34a",
+        fillColor: "#22c55e",
+        badgeClass: "risk-low",
+        text: "LOW",
+      };
+    default:
+      return {
+        strokeColor: "#2563eb",
+        fillColor: "#3b82f6",
+        badgeClass: "",
+        text: "UNASSESSED",
+      };
+  }
+}
+
+async function callPredictionApi(areasToPredict) {
+  const payload = {
+    areas: areasToPredict.map((a) => ({
+      id: a.id,
+      name: a.name || "Area",
+      latitude: a.center.lat,
+      longitude: a.center.lng,
+      date: a.date || todayString(),
+      custom_rainfall_1d: a.customRainfall ?? null,
+    })),
+  };
+
+  // 1. Try Next.js rewrites proxy /api/predict
+  try {
+    const res = await fetch("/api/predict", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      return await res.json();
+    }
+  } catch (err) {
+    console.warn("Proxy /api/predict unreachable, trying direct endpoint...", err);
+  }
+
+  // 2. Direct fallback to Python backend
+  const directRes = await fetch("http://127.0.0.1:5000/predict", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!directRes.ok) {
+    const errData = await directRes.json().catch(() => ({}));
+    throw new Error(errData.error || `Prediction failed with status ${directRes.status}`);
+  }
+  return await directRes.json();
+}
+
+async function pingBackend() {
+  try {
+    const res = await fetch("/api/health");
+    if (res.ok) return true;
+  } catch {
+    // try direct
+    try {
+      const direct = await fetch("http://127.0.0.1:5000/health");
+      if (direct.ok) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function PlaceSearch({ onPlaceSelect }) {
@@ -127,7 +208,6 @@ function PlaceSearch({ onPlaceSelect }) {
       return undefined;
     }
 
-    // Don't fetch if the user just selected this exact text from the dropdown
     if (
       selectedPrediction &&
       (query === selectedPrediction.text?.toString() ||
@@ -181,7 +261,6 @@ function PlaceSearch({ onPlaceSelect }) {
 
     setIsSubmitting(true);
     try {
-      // Use the new Place class to fetch location details
       const place = new places.Place(
         placeId ? { id: placeId } : { resourceName }
       );
@@ -192,7 +271,6 @@ function PlaceSearch({ onPlaceSelect }) {
         const coords = { lat: location.lat(), lng: location.lng() };
         const viewport = place.viewport?.toJSON?.() || null;
 
-        // Fit the map to the searched place when Google returns its bounds.
         if (place.viewport) {
           map.fitBounds(place.viewport);
         } else {
@@ -200,7 +278,6 @@ function PlaceSearch({ onPlaceSelect }) {
           map.setZoom(10);
         }
 
-        // Notify parent to add the area
         onPlaceSelect({
           name: displayName,
           center: coords,
@@ -319,7 +396,8 @@ function MapEvents({
             ...prev,
             {
               id: crypto.randomUUID(),
-              date: selectedDate,
+              name: `Area ${prev.length + 1}`,
+              date: selectedDate || todayString(),
               center: { ...center },
               radiusMeters,
               areaSquareMeters: areaFromRadius(radiusMeters),
@@ -334,9 +412,11 @@ function MapEvents({
         if (areaToEdit) {
           const radiusMeters = distanceMeters(areaToEdit.center, coords);
           setAreas((prev) =>
-              prev.map((a) => (a.id === selectedAreaId
+            prev.map((a) =>
+              a.id === selectedAreaId
                 ? { ...a, radiusMeters, areaSquareMeters: areaFromRadius(radiusMeters) }
-                : a))
+                : a
+            )
           );
           setLiveRadius(0);
           setMode("IDLE");
@@ -451,9 +531,9 @@ function SelectedBoundary({ placeIds, mapId }) {
       if (!selectedPlaceIds.has(feature.placeId)) return null;
 
       return {
-        fillColor: "#ef4444",
-        fillOpacity: 0.13,
-        strokeColor: "#b91c1c",
+        fillColor: "#2563eb",
+        fillOpacity: 0.18,
+        strokeColor: "#1d4ed8",
         strokeOpacity: 1,
         strokeWeight: 3,
       };
@@ -493,8 +573,13 @@ export default function DisasterMap() {
   const [isDraggingDelete, setIsDraggingDelete] = useState(false);
   const [dragPos, setDragPos] = useState({ x: 0, y: 0 });
   const [showRadiusNotice, setShowRadiusNotice] = useState(false);
+  const [infoWindowArea, setInfoWindowArea] = useState(null);
+
+  // Prediction & Backend state
+  const [backendOnline, setBackendOnline] = useState(null); // null = checking, true, false
   const [isPredicting, setIsPredicting] = useState(false);
-  const [predictionError, setPredictionError] = useState("");
+  const [predictionStatus, setPredictionStatus] = useState(null);
+
   const boundaryPlaceIds = useMemo(
     () => areas.map((area) => area.placeId).filter(Boolean),
     [areas]
@@ -502,6 +587,12 @@ export default function DisasterMap() {
 
   useEffect(() => {
     setSelectedDate(todayString());
+    // Initial health check
+    pingBackend().then(setBackendOnline);
+    const interval = setInterval(() => {
+      pingBackend().then(setBackendOnline);
+    }, 15000);
+    return () => clearInterval(interval);
   }, []);
 
   useEffect(() => {
@@ -520,16 +611,87 @@ export default function DisasterMap() {
     return () => window.removeEventListener("mousemove", handleMouseMove);
   }, [isDraggingDelete]);
 
-  function updateArea(id, updates) {
+  const updateArea = useCallback((id, updates) => {
     setAreas((prev) =>
       prev.map((area) => (area.id === id ? { ...area, ...updates } : area))
     );
-  }
+  }, []);
+
+  const deleteArea = useCallback((id) => {
+    setAreas((prev) => prev.filter((area) => area.id !== id));
+    if (selectedAreaId === id) {
+      setSelectedAreaId(null);
+    }
+    if (infoWindowArea?.id === id) {
+      setInfoWindowArea(null);
+    }
+  }, [selectedAreaId, infoWindowArea]);
+
+  // Model Prediction Runner
+  const runPredictions = useCallback(
+    async (targetAreas) => {
+      if (!targetAreas || targetAreas.length === 0) {
+        alert("Please create or search for at least one area first.");
+        return;
+      }
+
+      setIsPredicting(true);
+      setPredictionStatus({
+        message: `Extracting hydrological, terrain & rainfall features for ${targetAreas.length} location(s)...`,
+        type: "loading",
+      });
+
+      try {
+        const response = await callPredictionApi(targetAreas);
+        const results = response.results || [];
+        const resultMap = Object.fromEntries(results.map((r) => [r.id, r]));
+
+        setAreas((prev) =>
+          prev.map((area) => {
+            const pred = resultMap[area.id];
+            if (pred) {
+              return {
+                ...area,
+                prediction: pred,
+              };
+            }
+            return area;
+          })
+        );
+
+        // Calculate summary
+        const highCount = results.filter((r) => r.risk_level === "HIGH").length;
+        const medCount = results.filter((r) => r.risk_level === "MEDIUM").length;
+        const lowCount = results.filter((r) => r.risk_level === "LOW").length;
+
+        setPredictionStatus({
+          message: `Inference complete: ${highCount} High, ${medCount} Medium, ${lowCount} Low Risk.`,
+          type: "success",
+        });
+        setBackendOnline(true);
+      } catch (err) {
+        console.error("Prediction failed:", err);
+        setPredictionStatus({
+          message: `Prediction failed: ${err.message || "Could not connect to model backend"}`,
+          type: "error",
+        });
+        setBackendOnline(false);
+      } finally {
+        setIsPredicting(false);
+      }
+    },
+    []
+  );
+
+  const predictSingleArea = useCallback(
+    async (area) => {
+      await runPredictions([area]);
+    },
+    [runPredictions]
+  );
 
   const mapOptions = useMemo(
     () => ({
-      // Map restriction is disabled for now to allow users to explore outside India, but you can enable it if needed.
-      // restriction: { latLngBounds: INDIA_BOUNDS, strictBounds: false },
       mapTypeControl: true,
       streetViewControl: true,
       fullscreenControl: true,
@@ -538,60 +700,6 @@ export default function DisasterMap() {
     }),
     []
   );
-
-  function deleteArea(id) {
-    setAreas((prev) => prev.filter((area) => area.id !== id));
-    if (selectedAreaId === id) {
-      setSelectedAreaId(null);
-    }
-  }
-
-  async function runPredictions() {
-    if (areas.length === 0) {
-      setPredictionError("Add at least one area before running a prediction.");
-      return;
-    }
-
-    setIsPredicting(true);
-    setPredictionError("");
-    const apiUrl = process.env.NEXT_PUBLIC_FLOOD_API_URL || "http://127.0.0.1:5000";
-
-    try {
-      const results = await Promise.all(
-        areas.map(async (area) => {
-          const response = await fetch(`${apiUrl}/predict`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              location: area.name || "selected-area",
-              date: area.date || selectedDate || todayString(),
-              cells: [{ latitude: area.center.lat, longitude: area.center.lng }],
-            }),
-          });
-          const payload = await response.json().catch(() => ({}));
-          if (!response.ok) {
-            throw new Error(payload.error || `Prediction request failed (${response.status})`);
-          }
-          const prediction = payload.predictions?.[0];
-          if (!prediction) {
-            throw new Error("The prediction API returned no result for this area.");
-          }
-          return { id: area.id, prediction };
-        })
-      );
-
-      setAreas((currentAreas) =>
-        currentAreas.map((area) => {
-          const result = results.find((item) => item.id === area.id);
-          return result ? { ...area, prediction: result.prediction } : area;
-        })
-      );
-    } catch (error) {
-      setPredictionError(error.message || "Unable to reach the flood-risk API.");
-    } finally {
-      setIsPredicting(false);
-    }
-  }
 
   if (!apiKey) {
     return (
@@ -614,19 +722,17 @@ export default function DisasterMap() {
             <PlaceSearch
               onPlaceSelect={({ name, center: placeCenter, viewport, placeId, areaSquareMeters }) => {
                 const newId = crypto.randomUUID();
-                setAreas((prev) => [
-                  ...prev,
-                  {
-                    id: newId,
-                    name,
-                    date: selectedDate || todayString(),
-                    center: placeCenter,
-                    radiusMeters: null,
-                    viewport,
-                    areaSquareMeters,
-                    placeId,
-                  },
-                ]);
+                const newArea = {
+                  id: newId,
+                  name,
+                  date: selectedDate || todayString(),
+                  center: placeCenter,
+                  radiusMeters: null,
+                  viewport,
+                  areaSquareMeters,
+                  placeId,
+                };
+                setAreas((prev) => [...prev, newArea]);
                 setShowRadiusNotice(true);
               }}
             />
@@ -646,6 +752,7 @@ export default function DisasterMap() {
             </div>
           )}
 
+          {/* Floating Control Toolbar */}
           <div className="floating-menu">
             <button
               className={`menu-item ${mode !== "IDLE" ? "active" : ""}`}
@@ -653,17 +760,17 @@ export default function DisasterMap() {
                 if (mode === "IDLE") setMode("PLACING");
                 else setMode("IDLE");
               }}
-              title="Add Pin"
+              title="Add Pin / Custom Area"
             >
               📍
             </button>
             <button
-              className="menu-item"
-              onClick={runPredictions}
-              disabled={isPredicting}
-              title="Run flood-risk prediction"
+              className={`menu-item ${isPredicting ? "active" : ""}`}
+              onClick={() => runPredictions(areas)}
+              disabled={isPredicting || areas.length === 0}
+              title="Run Flood Risk Prediction"
             >
-              ✅
+              {isPredicting ? "⏳" : "✅"}
             </button>
             <button
               type="button"
@@ -678,6 +785,19 @@ export default function DisasterMap() {
             >
               🗑️
             </button>
+          </div>
+
+          {/* Map Risk Color Legend */}
+          <div className="risk-legend">
+            <span>
+              <span className="legend-dot legend-high" /> High Risk (≥65%)
+            </span>
+            <span>
+              <span className="legend-dot legend-medium" /> Med Risk (35-64%)
+            </span>
+            <span>
+              <span className="legend-dot legend-low" /> Low Risk (&lt;35%)
+            </span>
           </div>
 
           {isDraggingDelete && (
@@ -725,73 +845,166 @@ export default function DisasterMap() {
                   <Circle
                     center={center}
                     radius={liveRadius}
-                    strokeColor="#b91c1c"
+                    strokeColor="#3b82f6"
                     strokeOpacity={0.95}
                     strokeWeight={2}
-                    fillColor="#ef4444"
+                    fillColor="#3b82f6"
                     fillOpacity={0.16}
                     clickable={false}
                   />
                 )}
               </>
             )}
-            {areas.map((area, index) => (
-              <React.Fragment key={area.id}>
-                <Marker
-                  position={area.center}
-                  title={`Pin ${index + 1}`}
-                  draggable={mode === "EDITING" && selectedAreaId === area.id}
-                  onDragEnd={(e) => {
-                    const newPos = e.latLng;
-                    if (newPos) {
-                      updateArea(area.id, {
-                        center: { lat: newPos.lat(), lng: newPos.lng() },
-                      });
-                    }
-                  }}
-                  onClick={() => {
-                    setSelectedAreaId(area.id);
-                    setMode("EDITING");
-                  }}
-                />
-                {(() => {
-                  const isEditing = mode === "EDITING" && selectedAreaId === area.id;
-                  const displayRadius = isEditing && liveRadius > 0 ? liveRadius : area.radiusMeters;
-                  
-                  return displayRadius != null && displayRadius > 0 ? (
+            {areas.map((area, index) => {
+              const isEditing = mode === "EDITING" && selectedAreaId === area.id;
+              const displayRadius = isEditing && liveRadius > 0 ? liveRadius : area.radiusMeters;
+              const isPickingSize = isEditing && liveRadius > 0;
+
+              return (
+                <React.Fragment key={area.id}>
+                  <Marker
+                    position={area.center}
+                    title={`${area.name || `Pin ${index + 1}`} - ${area.prediction ? area.prediction.risk_percentage : "Uncalculated"}`}
+                    draggable={isEditing}
+                    onDragEnd={(e) => {
+                      const newPos = e.latLng;
+                      if (newPos) {
+                        updateArea(area.id, {
+                          center: { lat: newPos.lat(), lng: newPos.lng() },
+                        });
+                      }
+                    }}
+                    onClick={() => {
+                      setInfoWindowArea(area);
+                      setSelectedAreaId(area.id);
+                    }}
+                  />
+                  {displayRadius != null && displayRadius > 0 && (
                     <Circle
                       center={area.center}
                       radius={displayRadius}
-                      strokeColor={isEditing ? "#3b82f6" : riskColor(area.prediction?.risk)}
+                      strokeColor={isPickingSize ? "#3b82f6" : "#b91c1c"}
                       strokeOpacity={0.9}
-                      strokeWeight={isEditing ? 3 : 2}
-                      fillColor={isEditing ? "#3b82f6" : riskColor(area.prediction?.risk)}
-                      fillOpacity={0.13}
+                      strokeWeight={isPickingSize ? 3 : 2}
+                      fillColor={isPickingSize ? "#3b82f6" : "#ef4444"}
+                      fillOpacity={0.16}
                       clickable={false}
                     />
-                  ) : null;
-                })()}
-              </React.Fragment>
-            ))}
+                  )}
+                </React.Fragment>
+              );
+            })}
+
+            {/* Marker InfoWindow Details */}
+            {infoWindowArea && (
+              <InfoWindow
+                position={infoWindowArea.center}
+                onCloseClick={() => setInfoWindowArea(null)}
+              >
+                <div className="info-window-card">
+                  <h3>{infoWindowArea.name || "Selected Location"}</h3>
+                  <div className="info-window-badge-row">
+                    <span style={{ fontSize: "11px", color: "#64748b" }}>
+                      📅 {infoWindowArea.date}
+                    </span>
+                    {infoWindowArea.prediction ? (
+                      <span className={`risk-badge ${getRiskVisuals(infoWindowArea.prediction.risk_level).badgeClass}`}>
+                        {infoWindowArea.prediction.risk_level} ({infoWindowArea.prediction.risk_percentage})
+                      </span>
+                    ) : (
+                      <span className="risk-badge" style={{ background: "#f1f5f9", color: "#475569" }}>
+                        Pending
+                      </span>
+                    )}
+                  </div>
+
+                  {infoWindowArea.prediction?.features_extracted ? (
+                    <div className="info-grid">
+                      <div className="info-grid-item">
+                        <span>🌧️ 24h Rain</span>
+                        <strong>{infoWindowArea.prediction.features_extracted.rainfall_1d?.toFixed(1)} mm</strong>
+                      </div>
+                      <div className="info-grid-item">
+                        <span>🌧️ 7d Rain Sum</span>
+                        <strong>{infoWindowArea.prediction.features_extracted.rainfall_7d_sum?.toFixed(1)} mm</strong>
+                      </div>
+                      <div className="info-grid-item">
+                        <span>🌊 Dist to River</span>
+                        <strong>{infoWindowArea.prediction.features_extracted.dist_to_river_km?.toFixed(2)} km</strong>
+                      </div>
+                      <div className="info-grid-item">
+                        <span>⛰️ Elevation</span>
+                        <strong>{infoWindowArea.prediction.features_extracted.elevation?.toFixed(0)} m</strong>
+                      </div>
+                      <div className="info-grid-item">
+                        <span>💧 API Index</span>
+                        <strong>{infoWindowArea.prediction.features_extracted.api?.toFixed(1)}</strong>
+                      </div>
+                      <div className="info-grid-item">
+                        <span>📐 Slope</span>
+                        <strong>{infoWindowArea.prediction.features_extracted.slope?.toFixed(2)}°</strong>
+                      </div>
+                    </div>
+                  ) : (
+                    <p style={{ margin: "6px 0", fontSize: "12px", color: "#64748b" }}>
+                      Run risk analysis to extract topographical and rainfall features.
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn-predict-row"
+                    style={{ width: "100%", marginTop: "4px" }}
+                    onClick={() => predictSingleArea(infoWindowArea)}
+                    disabled={isPredicting}
+                  >
+                    {isPredicting ? "Predicting..." : "⚡ Run Risk Analysis"}
+                  </button>
+                </div>
+              </InfoWindow>
+            )}
           </Map>
         </section>
 
+        {/* Bottom Assessment Panel */}
         <section className="panel">
-          {(isPredicting || predictionError) && (
-            <div className="status" role={predictionError ? "alert" : "status"}>
-              {predictionError || "Loading flood-risk predictions..."}
+          <div className="panel-header-bar">
+            <div className="panel-title-wrap">
+              <h2>Disaster Risk Assessment</h2>
+              <span className={`backend-badge ${backendOnline === true ? "online" : backendOnline === false ? "offline" : ""}`}>
+                <span className="backend-dot" />
+                {backendOnline === true ? "ML Model Online" : backendOnline === false ? "Backend Offline" : "Checking Model..."}
+              </span>
+            </div>
+          </div>
+
+          {/* Prediction Status / Progress Banner */}
+          {predictionStatus && (
+            <div className="prediction-status" style={{ margin: "0 20px 10px 20px" }}>
+              <div className="prediction-status-icon">
+                <span />
+                <span />
+                <span />
+              </div>
+              <div className="prediction-status-copy">
+                <strong>Flood Risk Intelligence Engine</strong>
+                <span>{predictionStatus.message}</span>
+              </div>
             </div>
           )}
+
           {(mode === "DRAWING" || mode === "EDITING") && (
-            <div className="creation-controls">
+            <div className="creation-controls" style={{ padding: "0 20px" }}>
               <div className="live-stat">
                 <span>Center</span>
                 <strong>
                   {mode === "EDITING"
-                    ? (areas.find(a => a.id === selectedAreaId)?.center
-                        ? `${areas.find(a => a.id === selectedAreaId).center.lat.toFixed(6)}, ${areas.find(a => a.id === selectedAreaId).center.lng.toFixed(6)}`
-                        : "Selecting...")
-                    : (center ? `${center.lat.toFixed(6)}, ${center.lng.toFixed(6)}` : "Selecting...")}
+                    ? areas.find((a) => a.id === selectedAreaId)?.center
+                      ? `${areas.find((a) => a.id === selectedAreaId).center.lat.toFixed(6)}, ${areas.find((a) => a.id === selectedAreaId).center.lng.toFixed(6)}`
+                      : "Selecting..."
+                    : center
+                    ? `${center.lat.toFixed(6)}, ${center.lng.toFixed(6)}`
+                    : "Selecting..."}
                 </strong>
               </div>
               <div className="live-stat">
@@ -801,122 +1014,154 @@ export default function DisasterMap() {
                     mode === "EDITING" && liveRadius === 0
                       ? getAreaSquareMeters(areas.find((area) => area.id === selectedAreaId))
                       : areaFromRadius(liveRadius)
-                  ).km || "0.000"} km²
+                  ).km || "0.000"}{" "}
+                  km²
                 </strong>
               </div>
             </div>
           )}
 
-          <div className={`table-wrap ${isTableCollapsed ? "collapsed" : ""}`}>
+          {/* Collapsible Assessment Table */}
+          <div className={`table-wrap ${isTableCollapsed ? "collapsed" : ""}`} style={{ margin: "0 20px 20px 20px" }}>
             <table>
               <thead onClick={() => setIsTableCollapsed(!isTableCollapsed)} style={{ cursor: "pointer" }}>
                 <tr className="collapsible-header">
-                  <th>Pin</th>
+                  <th>Location / Pin</th>
                   <th>Date</th>
-                  <th>Center Latitude</th>
-                  <th>Center Longitude</th>
+                  <th>Latitude</th>
+                  <th>Longitude</th>
+                  <th>Flood Risk Level</th>
+                  <th>Rain (1d / 7d)</th>
+                  <th>River Dist / Elevation</th>
                   <th>Area (km²)</th>
-                  <th>Radius (km)</th>
-                  <th>Risk</th>
-                  <th>Probability</th>
                   <th>Action</th>
-                  <th className="collapse-indicator">{isTableCollapsed ? "Expand" : "Collapse"}</th>
+                  <th className="collapse-indicator">{isTableCollapsed ? "▲ Expand" : "▼ Collapse"}</th>
                 </tr>
               </thead>
               {!isTableCollapsed && (
                 <tbody>
                   {areas.length === 0 ? (
                     <tr>
-                      <td colSpan="9" className="empty">No disaster areas created yet.</td>
+                      <td colSpan="10" className="empty">
+                        No disaster areas created yet. Use the search bar or click 📍 to place pins on the map.
+                      </td>
                     </tr>
                   ) : (
-                    areas.map((area, index) => (
-                      <tr
-                        key={area.id}
-                        style={{
-                          backgroundColor: selectedAreaId === area.id ? "#e0f2fe" : "transparent",
-                          cursor: "default",
-                        }}
-                      >
-                        <td>
-                          <input
-                            type="text"
-                            className="table-text-input"
-                            value={area.name || `Pin ${index + 1}`}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => updateArea(area.id, { name: e.target.value })}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="date"
-                            className="table-date-input"
-                            value={area.date}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => updateArea(area.id, { date: e.target.value })}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            className="table-num-input"
-                            value={area.center?.lat?.toFixed(6) ?? ""}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => {
-                              const val = parseFloat(e.target.value);
-                              if (!isNaN(val)) {
-                                updateArea(area.id, { center: { ...area.center, lat: val } });
-                              }
-                            }}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            className="table-num-input"
-                            value={area.center?.lng?.toFixed(6) ?? ""}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => {
-                              const val = parseFloat(e.target.value);
-                              if (!isNaN(val)) {
-                                updateArea(area.id, { center: { ...area.center, lng: val } });
-                              }
-                            }}
-                          />
-                        </td>
-                        <td>{formatArea(getAreaSquareMeters(area)).km}</td>
-                        <td>
-                          {area.radiusMeters > 0 ? (area.radiusMeters / 1000).toFixed(3) : ""}
-                        </td>
-                        <td>
-                          {area.prediction ? (
-                            <span className={`risk-badge risk-${area.prediction.risk.toLowerCase()}`}>
-                              {area.prediction.risk}
-                            </span>
-                          ) : "-"}
-                        </td>
-                        <td>
-                          {area.prediction ? `${(area.prediction.probability * 100).toFixed(1)}%` : "-"}
-                        </td>
-                        <td>
-                          <button
-                            className="delete-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              deleteArea(area.id);
-                            }}
-                            style={{
-                              background: "none",
-                              border: "none",
-                              cursor: "pointer",
-                              fontSize: "14px",
-                            }}
-                          >
-                            🗑️
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                    areas.map((area, index) => {
+                      const pred = area.prediction;
+                      const riskVisual = getRiskVisuals(pred?.risk_level);
+                      const feats = pred?.features_extracted;
+
+                      return (
+                        <tr
+                          key={area.id}
+                          style={{
+                            backgroundColor: selectedAreaId === area.id ? "#f0f9ff" : "transparent",
+                            cursor: "default",
+                          }}
+                          onClick={() => {
+                            setSelectedAreaId(area.id);
+                            setInfoWindowArea(area);
+                          }}
+                        >
+                          <td>
+                            <input
+                              type="text"
+                              className="table-text-input"
+                              value={area.name || `Pin ${index + 1}`}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => updateArea(area.id, { name: e.target.value })}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="date"
+                              className="table-date-input"
+                              value={area.date}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => updateArea(area.id, { date: e.target.value })}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              className="table-num-input"
+                              value={area.center?.lat?.toFixed(6) ?? ""}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                if (!isNaN(val)) {
+                                  updateArea(area.id, { center: { ...area.center, lat: val } });
+                                }
+                              }}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              className="table-num-input"
+                              value={area.center?.lng?.toFixed(6) ?? ""}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                if (!isNaN(val)) {
+                                  updateArea(area.id, { center: { ...area.center, lng: val } });
+                                }
+                              }}
+                            />
+                          </td>
+                          <td style={{ padding: "8px 16px" }}>
+                            {pred ? (
+                              <span className={`risk-badge ${riskVisual.badgeClass}`}>
+                                {pred.risk_level} ({pred.risk_percentage})
+                              </span>
+                            ) : (
+                              <span style={{ color: "#94a3b8", fontSize: "12px" }}>Not run</span>
+                            )}
+                          </td>
+                          <td style={{ padding: "8px 16px" }}>
+                            {feats ? (
+                              <span className="feature-pill">
+                                {feats.rainfall_1d?.toFixed(1)} / {feats.rainfall_7d_sum?.toFixed(1)} mm
+                              </span>
+                            ) : (
+                              <span style={{ color: "#94a3b8", fontSize: "12px" }}>—</span>
+                            )}
+                          </td>
+                          <td style={{ padding: "8px 16px" }}>
+                            {feats ? (
+                              <span className="feature-pill">
+                                {feats.dist_to_river_km?.toFixed(1)} km / {feats.elevation?.toFixed(0)} m
+                              </span>
+                            ) : (
+                              <span style={{ color: "#94a3b8", fontSize: "12px" }}>—</span>
+                            )}
+                          </td>
+                          <td style={{ padding: "8px 16px" }}>
+                            {formatArea(getAreaSquareMeters(area)).km || "—"}
+                          </td>
+                          <td style={{ padding: "8px 16px" }} onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className="btn-predict-row"
+                              onClick={() => predictSingleArea(area)}
+                              disabled={isPredicting}
+                            >
+                              ⚡ Predict
+                            </button>
+                          </td>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <button
+                              className="delete-btn"
+                              onClick={() => deleteArea(area.id)}
+                              title="Delete area"
+                            >
+                              🗑️
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               )}

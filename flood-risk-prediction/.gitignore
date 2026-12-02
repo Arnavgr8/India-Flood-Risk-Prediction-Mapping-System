@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+
+# Real datasets and trained artifacts
+data/raw/**
+data/processed/**
+data/processed/training.csv
+model.pkl
+!data/raw/**/
+!data/processed/**/
+!data/raw/**/.gitkeep
+!data/processed/**/.gitkeep
+!models/.gitkeep
