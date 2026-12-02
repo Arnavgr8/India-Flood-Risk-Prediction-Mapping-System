@@ -1,90 +1,100 @@
-# India Flood-Risk Prediction & Mapping System
+# Flood Risk Prediction
 
-An interactive flood-risk mapping application that combines geographical area selection with a data-driven flood-risk prediction pipeline. The system uses historical flood records, IMD rainfall data, and geospatial processing to support flood-risk assessment across India.
+A map-based flood-risk prediction prototype for locations in India. The Next.js frontend lets you search for places or draw areas on a Google Map. When you run a prediction, it sends each area's center coordinates and selected date to a Flask API. The Python backend extracts terrain, river, and rainfall features, runs the trained model, and returns a risk level and probability for the frontend to display.
 
-## Key Features
+> **Prediction scope:** Each drawn or searched area is currently predicted at its center point. The drawn circle is a map selection aid; the backend does not calculate a separate prediction for every point inside it.
 
-### Interactive Flood Mapping
-- Interactive Google Maps interface for exploring geographical locations.
-- Search for locations using Google Places Autocomplete.
-- Select geographical areas using adjustable radius-based pins.
-- Select dates and save multiple geographical areas.
-- View saved locations and their associated geographical information in a tabular format.
+## How it works
 
-### Flood-Risk Prediction Pipeline
-- Processes historical flood-event records and daily gridded rainfall data from IMD.
-- Maps rainfall grid points and historical flood events to district boundaries using geospatial processing.
-- Uses geographical coordinates and 24-hour rainfall as model features.
-- Uses an XGBoost baseline for flood probability estimation.
-- Supports LOW, MEDIUM, and HIGH risk classifications.
+1. Search for a place or draw an area on the map.
+2. Choose a date and select **Predict**.
+3. The frontend sends the area's latitude, longitude, date, and optional one-day rainfall override to the Flask API.
+4. The backend samples terrain and river data, looks up rainfall data, and runs the saved model.
+5. The frontend shows the LOW, MEDIUM, or HIGH risk result and extracted feature values.
 
-## Technology Stack
+The prediction API is in `flood-risk-prediction/app.py`; the inference and feature extraction code is in `flood-risk-prediction/src/`.
 
-**Frontend**
-- Next.js 16
-- React 19
-- Google Maps JavaScript API
-- `@vis.gl/react-google-maps`
+## Requirements
 
-**Backend & Machine Learning**
-- Python
-- Flask
-- XGBoost
+- Node.js and npm
+- Python 3.10 or later
+- A Google Maps JavaScript API key with Maps JavaScript API and Places API (New) enabled
+- The model and geospatial/rainfall data files expected under `flood-risk-prediction/`
 
-**Data & Geospatial Processing**
-- IMD Gridded Rainfall Data (NetCDF)
-- Historical India Flood Inventory
-- District Boundary Shapefiles (ADM2)
+The Python dependencies are Flask, Flask-CORS, joblib, NumPy, pandas, scikit-learn, XGBoost, rasterio, GeoPandas, Shapely, xarray, and netCDF4. Install compatible versions for your Python platform. Geospatial packages such as rasterio and GeoPandas may require platform-specific setup.
 
-## Data Sources
+## Configure Google Maps
 
-### Historical Flood Inventory
-- 6,876 recorded flood events.
-- Events dated between January 1967 and September 2023.
-- Contains district and state information.
+Copy `.env.example` to `.env.local` and set your browser-restricted API key:
 
-### IMD Rainfall Dataset
-- Daily gridded rainfall measurements in millimetres.
-- Spatial resolution of 0.25 degrees.
-- Geographic coverage across India.
+```env
+NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=your_api_key
+NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID=your_map_id
+NEXT_PUBLIC_GOOGLE_MAPS_BOUNDARIES_ENABLED=false
+```
 
-## Prediction Pipeline
+The map and place search require the API key. A map ID with the relevant boundary feature layers is needed to highlight selected administrative boundaries. Keep browser keys restricted to the domains used by your app.
 
-The initial model uses three features:
+## Run locally
 
-- Latitude
-- Longitude
-- 24-hour rainfall (`rainfall_24h`)
+From the repository root, start the Python API in one terminal:
 
-The target variable is `flooded`, where 0 represents no flood and 1 represents a flood event.
+```powershell
+py -3 -m pip install flask flask-cors joblib numpy pandas scikit-learn xgboost rasterio geopandas shapely xarray netCDF4
+py -3 flood-risk-prediction/app.py
+```
 
-Historical flood events are mapped to district boundaries because the inventory does not contain individual event coordinates. Corresponding rainfall grid cells are then used to prepare the training dataset.
+In a second terminal, install and start the frontend:
 
-## Application Architecture
+```powershell
+npm install
+npm run dev
+```
 
-The application consists of two main components:
+Open [http://localhost:3000](http://localhost:3000). The frontend checks the backend at `http://127.0.0.1:5000/health`; the Next.js `/api/*` rewrite forwards requests to that backend. To use a different backend URL, set `NEXT_PUBLIC_API_URL` before starting Next.js.
 
-1. **Next.js Frontend:** Handles map interaction, location search, geographical area selection, date selection, and saved location inputs.
-2. **Flask Backend:** Handles rainfall data processing, geospatial preparation, and the flood-risk prediction workflow.
+## API overview
 
-The planned prediction API accepts a selected date, geographical coordinates, and rainfall information, and returns flood-probability and risk-classification results.
+The backend exposes:
 
-## Project Structure
+- `GET /health` — checks that the model and API are available.
+- `POST /predict` — predicts one coordinate or a list of areas.
 
-The project contains two application components:
+Example request:
 
-- `frontend/` – Next.js mapping interface.
-- `backend/` – Flask application, data preparation scripts, training pipeline, and prediction logic.
+```json
+{
+  "areas": [
+    {
+      "id": "area-1",
+      "name": "Guwahati",
+      "latitude": 26.1445,
+      "longitude": 91.7362,
+      "date": "2024-07-05",
+      "custom_rainfall_1d": null
+    }
+  ]
+}
+```
 
-## Future Improvements
+Each result includes a `risk_level`, `risk_percentage`, `flood_probability`, and `features_extracted` object. The frontend uses the returned `id` to attach each prediction to the right map area.
 
-- Complete frontend-to-backend prediction integration.
-- Train and evaluate the flood prediction model.
-- Integrate reliable rainfall forecasts for forward-looking predictions.
-- Improve geographical labelling using more precise flood-event location data.
-- Expand model features and evaluate prediction performance.
+## Data and date limitations
 
----
+- The backend reads the trained artifact at `flood-risk-prediction/models/flood_xgboost_model.joblib` and terrain, river, and rainfall files under `flood-risk-prediction/data/raw/`.
+- Predictions require those files to be present locally. The model is not retrained when the API starts.
+- Rainfall comes from the available historical IMD NetCDF files. If the selected year is outside the available range, the extractor maps it to an available year; a future date is therefore **not a live forecast**.
+- The selected circle's radius is not included in the current model input. Risk describes the center coordinate and date.
+- The model reports LOW below 35% probability, MEDIUM from 35% to below 65%, and HIGH at 65% or above.
 
-**Project:** India Flood-Risk Prediction & Mapping System  
-**Purpose:** Geospatial flood-risk assessment and interactive mapping across India.
+## Project structure
+
+```text
+app/                         Next.js map and frontend
+flood-risk-prediction/
+  app.py                     Flask prediction API
+  src/predict.py             Model inference pipeline
+  src/extractors.py          Terrain, river, and rainfall features
+  models/                    Saved trained model
+  data/raw/                  Source geospatial and rainfall data
+```
